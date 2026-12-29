@@ -13,6 +13,7 @@ import asyncssh
 
 from app.core.db import utc_now
 from app.models.connection import Connection
+from app.services.auxiliary_ssh import AuxiliarySSHClientPool
 from app.services.enhanced_session import (
     EnhancedSessionError,
     close_ssh_resources,
@@ -30,7 +31,6 @@ LOGGER = logging.getLogger(__name__)
 TARGET_PROBE_RTT_WINDOW = 8
 TARGET_PROBE_TIMEOUT_SECONDS = 5.0
 TARGET_PROBE_COMMAND = "printf '__wsg_probe__'"
-
 
 class SessionManager:
     def __init__(
@@ -55,6 +55,7 @@ class SessionManager:
         self._broadcaster = broadcaster
         self._on_session_disconnect = on_session_disconnect
         self._keepalive_binary_dir = Path(keepalive_binary_dir).resolve() if keepalive_binary_dir else None
+        self.auxiliary_clients = AuxiliarySSHClientPool(lambda conn, auth: self.connect_client(conn, auth))
 
     def _schedule_tmux_probe(self, session: ManagedSession, rows: int, cols: int) -> None:
         async def _probe() -> None:
@@ -268,22 +269,27 @@ class SessionManager:
         connection: Connection,
         auth_payload: dict[str, Any],
     ) -> RemoteCapabilities:
-        client = await self.connect_client(connection, auth_payload)
+        client = None
+        stage = "SSH 建连和认证"
         try:
-            arch_result = await client.run("uname -m", check=False)
-            os_result = await client.run("uname -s", check=False)
-            arch = (arch_result.stdout or "").strip()
-            remote_os = (os_result.stdout or "").strip()
+            client = await self.connect_client(connection, auth_payload)
+            stage = "读取目标系统信息"
+            arch = ((await client.run("uname -m", check=False)).stdout or "").strip()
+            remote_os = ((await client.run("uname -s", check=False)).stdout or "").strip()
             if self.resolve_keepalive_binary(arch, remote_os) is None:
                 return RemoteCapabilities(arch, remote_os, False, "当前目标机器不支持增强持久化连接")
+            stage = "探测增强持久化能力"
             try:
                 remote_dir = await probe_remote_enhanced_environment(client)
             except EnhancedSessionError as error:
                 return RemoteCapabilities(arch, remote_os, False, str(error))
             return RemoteCapabilities(arch, remote_os, True, enhanced_remote_dir=remote_dir)
+        except Exception as error:
+            self._logger.info("SSH 验证失败 connection_id=%s 阶段=%s 异常=%s", connection.id, stage, type(error).__name__)
+            raise
         finally:
-            client.close()
-            await client.wait_closed()
+            if client is not None:
+                await close_ssh_resources(client)
 
     async def detect_remote_platform(self, connection: Connection, auth_payload: dict[str, Any]) -> tuple[str, str]:
         capabilities = await self.detect_remote_capabilities(connection, auth_payload)
@@ -356,6 +362,7 @@ class SessionManager:
                     session.status = "disconnected"
                     session.last_activity = utc_now()
                     manager._sessions.pop(session.session_id, None)
+                    manager.auxiliary_clients.discard_session(session.session_id)
                     manager._cancel_target_network_probe(session.session_id)
                     if manager._broadcaster:
                         asyncio.create_task(manager._broadcaster.broadcast(session.user_id, session.status_payload()))
@@ -461,6 +468,7 @@ class SessionManager:
     async def close_session(self, session_id: str, terminate_enhanced: bool = False) -> None:
         self._cancel_target_network_probe(session_id)
         session = self._sessions.pop(session_id, None)
+        await self.auxiliary_clients.close_session(session_id)
         if session:
             if terminate_enhanced:
                 await self._terminate_enhanced_tmux(session)

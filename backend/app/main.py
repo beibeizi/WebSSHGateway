@@ -111,6 +111,10 @@ def create_app() -> FastAPI:
         if app_state.start_session_sync_worker:
             app_state.start_session_sync_worker()
 
+    @app.on_event("shutdown")
+    async def _close_auxiliary_clients() -> None:
+        await session_manager.auxiliary_clients.close()
+
     # 添加请求日志中间件
     app.add_middleware(RequestLoggingMiddleware)
 
