@@ -24,7 +24,7 @@ from app.services.enhanced_session import (
 )
 from app.services.managed_session import ManagedSession
 from app.services.session_updates import SessionBroadcaster
-from app.services.types import PtyInfo, SessionBuffer
+from app.services.types import PtyInfo, RemoteCapabilities, SessionBuffer
 
 LOGGER = logging.getLogger(__name__)
 TARGET_PROBE_RTT_WINDOW = 8
@@ -267,7 +267,7 @@ class SessionManager:
         self,
         connection: Connection,
         auth_payload: dict[str, Any],
-    ) -> tuple[str, str, bool, str | None]:
+    ) -> RemoteCapabilities:
         client = await self.connect_client(connection, auth_payload)
         try:
             arch_result = await client.run("uname -m", check=False)
@@ -275,21 +275,21 @@ class SessionManager:
             arch = (arch_result.stdout or "").strip()
             remote_os = (os_result.stdout or "").strip()
             if self.resolve_keepalive_binary(arch, remote_os) is None:
-                return arch, remote_os, False, "当前目标机器不支持增强持久化连接"
+                return RemoteCapabilities(arch, remote_os, False, "当前目标机器不支持增强持久化连接")
             try:
-                await probe_remote_enhanced_environment(client)
+                remote_dir = await probe_remote_enhanced_environment(client)
             except EnhancedSessionError as error:
-                return arch, remote_os, False, str(error)
-            return arch, remote_os, True, None
+                return RemoteCapabilities(arch, remote_os, False, str(error))
+            return RemoteCapabilities(arch, remote_os, True, enhanced_remote_dir=remote_dir)
         finally:
             client.close()
             await client.wait_closed()
 
     async def detect_remote_platform(self, connection: Connection, auth_payload: dict[str, Any]) -> tuple[str, str]:
-        arch, remote_os, _, _ = await self.detect_remote_capabilities(connection, auth_payload)
-        return arch, remote_os
+        capabilities = await self.detect_remote_capabilities(connection, auth_payload)
+        return capabilities.arch, capabilities.remote_os
 
-    def resolve_keepalive_binary(self, arch: str, remote_os: str) -> tuple[Path, str] | None:
+    def resolve_keepalive_binary(self, arch: str, remote_os: str) -> Path | None:
         return resolve_keepalive_binary(self._keepalive_binary_dir, arch, remote_os)
 
     async def _ensure_remote_keepalive_binary(
@@ -371,8 +371,7 @@ class SessionManager:
                 keepalive = self.resolve_keepalive_binary(connection.remote_arch or "", connection.remote_os or "")
                 if not keepalive:
                     raise EnhancedSessionError("当前目标机器不支持增强持久化连接")
-                local_binary, _ = keepalive
-                await self._ensure_remote_keepalive_binary(client, local_binary, tmux_binary_path)
+                await self._ensure_remote_keepalive_binary(client, keepalive, tmux_binary_path)
                 created_tmux = await initialize_tmux_session(
                     client,
                     tmux_binary_path,

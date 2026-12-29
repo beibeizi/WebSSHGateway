@@ -61,7 +61,11 @@ flowchart LR
 
 ### 4.3 增强会话持久化
 
-增强模式依赖 `session-transfer-files/tmux` 下的保活二进制与远端 `tmux`。
+网关按远端系统和架构匹配 `session-transfer-files/tmux` 中的保活组件。目标机器无需预装 tmux。
+
+- 连接验证依次检查 `/tmp` 和 `/var/tmp` 下当前 SSH 用户独享的 `.webssh-gateway-<UID>` 目录。目录须归当前用户所有、权限为 `0700`，并通过写入和执行验证。
+- `connections.enhanced_remote_dir` 缓存选中的目录。两个位置均不可用时仍可使用普通 SSH，管理员调整目录策略后可点击「重新验证」。
+- 首次升级清除旧的增强能力缓存，下一次准备或创建会话时重新探测。已创建的会话继续使用 `sessions.tmux_binary_path` 保存的路径，重连不会随连接重新选址。
 
 - 会话断开后会进入 `disconnected` 状态。
 - 后台 worker 基于重试间隔策略自动尝试恢复。

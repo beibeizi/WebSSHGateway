@@ -20,6 +20,15 @@ class PtyInfo:
     cols: int
 
 
+@dataclass(frozen=True)
+class RemoteCapabilities:
+    arch: str
+    remote_os: str
+    enhanced_supported: bool
+    enhanced_probe_error: str | None = None
+    enhanced_remote_dir: str | None = None
+
+
 class SessionHandle(Protocol):
     session_id: str
 

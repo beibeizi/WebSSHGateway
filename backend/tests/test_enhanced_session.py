@@ -10,6 +10,7 @@ import pytest
 from app.services.enhanced_session import (
     EnhancedSessionError,
     close_ssh_resources,
+    build_remote_binary_path,
     ensure_remote_binary,
     is_retryable_enhanced_error,
     probe_remote_enhanced_environment,
@@ -51,7 +52,7 @@ class RecordingClient:
 
     async def run(self, command: str, **kwargs: Any) -> CommandResult:
         self.commands.append((command, kwargs))
-        if command.startswith("test -x "):
+        if command.startswith("test -e "):
             return CommandResult(exit_status=1)
         if "wc -c" in command:
             return CommandResult(stdout=f"{self.expected_size}\n")
@@ -69,7 +70,7 @@ class RecordingClient:
 class ExistingBinaryClient(RecordingClient):
     async def run(self, command: str, **kwargs: Any) -> CommandResult:
         self.commands.append((command, kwargs))
-        if command.startswith("test -x "):
+        if command.startswith("test -e "):
             return CommandResult()
         if command.endswith(" -V"):
             return CommandResult(stdout="tmux 3.6a\n")
@@ -77,13 +78,16 @@ class ExistingBinaryClient(RecordingClient):
 
 
 class CapabilityClient:
-    def __init__(self, *, directory_available: bool = True, executable: bool = True) -> None:
+    def __init__(self, *, directory_available: bool = True, executable: bool = True, uid: int = 1000) -> None:
+        self.uid = uid
         self.directory_available = directory_available
         self.executable = executable
         self.commands: list[tuple[str, dict[str, Any]]] = []
 
     async def run(self, command: str, **kwargs: Any) -> CommandResult:
         self.commands.append((command, kwargs))
+        if command == "id -u":
+            return CommandResult(stdout=str(self.uid))
         if command.startswith("test -d "):
             return CommandResult(exit_status=0 if self.directory_available else 1)
         if "wc -c" in command:
@@ -187,13 +191,44 @@ def test_ensure_remote_binary_reuses_valid_existing_binary(tmp_path: Path) -> No
 def test_probe_remote_enhanced_environment_streams_and_executes_probe() -> None:
     client = CapabilityClient()
 
-    asyncio.run(probe_remote_enhanced_environment(client))
+    selected = asyncio.run(probe_remote_enhanced_environment(client))
+    assert selected == "/tmp/.webssh-gateway-1000"
+    assert not any("/var/tmp" in command for command, _ in client.commands)
 
     stream_calls = [kwargs for command, kwargs in client.commands if "cat >" in command]
     assert len(stream_calls) == 1
     assert stream_calls[0]["encoding"] is None
     assert isinstance(stream_calls[0]["input"], bytes)
     assert any(command.startswith("chmod 700 ") for command, _ in client.commands)
+    assert any(command.startswith("rm -f ") for command, _ in client.commands)
+
+
+def test_noexec_tmp_selects_private_var_tmp_and_cleans_both_probes() -> None:
+    class NasClient(CapabilityClient):
+        async def run(self, command: str, **kwargs: Any) -> CommandResult:
+            self.executable = "/var/tmp/" in command
+            return await super().run(command, **kwargs)
+
+    client = NasClient(uid=1024)
+    selected = asyncio.run(probe_remote_enhanced_environment(client))
+    assert selected == "/var/tmp/.webssh-gateway-1024"
+    assert build_remote_binary_path(selected, "amd64") == f"{selected}/tmux.x86_64"
+    assert sum(cmd.startswith("rm -f ") for cmd, _ in client.commands) == 2
+    other = asyncio.run(probe_remote_enhanced_environment(NasClient(uid=1025)))
+    assert other != selected
+
+
+def test_connection_failure_does_not_try_another_directory() -> None:
+    class DisconnectedClient(CapabilityClient):
+        async def run(self, command: str, **kwargs: Any) -> CommandResult:
+            if command.startswith("chmod 700 "):
+                raise ConnectionResetError()
+            return await super().run(command, **kwargs)
+
+    client = DisconnectedClient()
+    with pytest.raises(ConnectionResetError):
+        asyncio.run(probe_remote_enhanced_environment(client))
+    assert not any("/var/tmp" in command for command, _ in client.commands)
     assert any(command.startswith("rm -f ") for command, _ in client.commands)
 
 

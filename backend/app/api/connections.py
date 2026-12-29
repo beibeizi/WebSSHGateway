@@ -7,6 +7,7 @@ from sqlalchemy import select
 
 from app.api.dependencies import AppState, get_current_user, get_db, get_state
 from app.core.db import utc_now
+from app.core.i18n import DEFAULT_LANGUAGE, resolve_http_language, translate_message
 from app.models.connection import Connection
 from app.models.session import SessionRecord
 from app.schemas.api import ConnectionCreateRequest, ConnectionResponse, ConnectionUpdateRequest, SessionStatusResponse
@@ -19,7 +20,7 @@ from app.services.ssh_manager import SessionManager
 router = APIRouter(prefix="/connections", tags=["connections"])
 
 
-def _build_connection_response(conn: Connection) -> ConnectionResponse:
+def _build_connection_response(conn: Connection, language: str = DEFAULT_LANGUAGE) -> ConnectionResponse:
     return ConnectionResponse(
         id=conn.id,
         name=conn.name,
@@ -33,7 +34,7 @@ def _build_connection_response(conn: Connection) -> ConnectionResponse:
         remote_probe_error=conn.remote_probe_error,
         remote_probe_checked_at=conn.remote_probe_checked_at,
         enhanced_supported=bool(conn.enhanced_supported),
-        enhanced_probe_error=conn.enhanced_probe_error,
+        enhanced_probe_error=translate_message(conn.enhanced_probe_error, language) if conn.enhanced_probe_error else None,
         created_at=conn.created_at,
         updated_at=conn.updated_at,
     )
@@ -57,9 +58,11 @@ def _schedule_connection_probe(
 
 
 @router.get("", response_model=list[ConnectionResponse])
-def list_connections(user=Depends(get_current_user), db=Depends(get_db)) -> list[ConnectionResponse]:
+def list_connections(
+    user=Depends(get_current_user), db=Depends(get_db), language: str = Depends(resolve_http_language)
+) -> list[ConnectionResponse]:
     connections = db.execute(select(Connection).where(Connection.user_id == user.id)).scalars().all()
-    return [_build_connection_response(conn) for conn in connections]
+    return [_build_connection_response(conn, language) for conn in connections]
 
 
 @router.post("", response_model=ConnectionResponse)
