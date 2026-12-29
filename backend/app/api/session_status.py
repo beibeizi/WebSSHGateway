@@ -40,5 +40,5 @@ async def get_session_status_summary(
     user=Depends(get_current_user),
     db=Depends(get_db),
 ) -> SessionStatusSummary:
-    async with resolve_ssh_client(session_id, state, user, db) as client:
+    async with resolve_ssh_client(session_id, state, user, db, reuse=True) as client:
         return await collect_session_status_summary(client)

@@ -1,7 +1,6 @@
 ﻿from __future__ import annotations
 
 import asyncio
-import json
 import re
 import tempfile
 import os
@@ -21,7 +20,7 @@ from app.api.dependencies import AppState, get_current_user, get_state, get_db
 from app.core.logging import get_logger, get_recent_logs
 from app.models.connection import Connection
 from app.models.session import SessionRecord
-from app.services.crypto import CryptoService, EncryptedPayload
+from app.services.connection_probe import decrypt_connection_auth
 from app.schemas.system_metrics import (
     DiskList, NetworkInfo, ProcessList, SystemOverview, SystemStats,
 )
@@ -132,6 +131,8 @@ async def resolve_ssh_client(
     state: AppState,
     user,
     db,
+    *,
+    reuse: bool = False,
 ) -> AsyncIterator:
     record = db.execute(
         select(SessionRecord).where(SessionRecord.id == session_id, SessionRecord.user_id == user.id)
@@ -145,15 +146,16 @@ async def resolve_ssh_client(
     if not conn:
         raise HTTPException(status_code=404, detail="连接不存在")
 
-    crypto = CryptoService(state.config.secret_keys)
-    auth_data = json.loads(conn.auth_data)
-    decrypted = crypto.decrypt(EncryptedPayload(nonce=auth_data["nonce"], ciphertext=auth_data["ciphertext"]))
-    auth_payload = json.loads(decrypted)
+    manager = state.session_manager
+    if reuse:
+        # 增强终端的 PTY 存活时，终端客户端的附加命令通道仍可能失效。
+        if manager.get_session(session_id) is None:
+            raise HTTPException(status_code=404, detail="会话不存在")
+        async with manager.auxiliary_clients.acquire(session_id, conn, decrypt_connection_auth(conn, state.config)) as client:
+            yield client
+        return
 
-    # System/file APIs must not reuse the terminal session SSH client.
-    # Long-lived enhanced sessions may keep the tmux PTY channel alive while
-    # auxiliary exec channels on the same client become unusable.
-    client = await state.session_manager.connect_client(conn, auth_payload)
+    client = await manager.connect_client(conn, decrypt_connection_auth(conn, state.config))
     try:
         yield client
     finally:
@@ -185,7 +187,7 @@ async def get_system_stats(
     db=Depends(get_db),
 ) -> SystemStats:
     """获取远程服务器系统状态信息（CPU、内存、交换区）"""
-    async with resolve_ssh_client(session_id, state, user, db) as client:
+    async with resolve_ssh_client(session_id, state, user, db, reuse=True) as client:
         return await collect_system_stats(client)
 
 
@@ -197,7 +199,7 @@ async def get_network_stats(
     db=Depends(get_db),
 ) -> NetworkInfo:
     """获取远程服务器网络速度"""
-    async with resolve_ssh_client(session_id, state, user, db) as client:
+    async with resolve_ssh_client(session_id, state, user, db, reuse=True) as client:
         return await collect_network_stats(client)
 
 
@@ -209,7 +211,7 @@ async def get_processes(
     db=Depends(get_db),
 ) -> ProcessList:
     """获取远程服务器进程列表"""
-    async with resolve_ssh_client(session_id, state, user, db) as client:
+    async with resolve_ssh_client(session_id, state, user, db, reuse=True) as client:
         return await collect_processes(client)
 
 
@@ -329,7 +331,7 @@ async def get_disks(
     db=Depends(get_db),
 ) -> DiskList:
     """获取磁盘挂载信息"""
-    async with resolve_ssh_client(session_id, state, user, db) as client:
+    async with resolve_ssh_client(session_id, state, user, db, reuse=True) as client:
         return await collect_disks(client)
 
 
@@ -341,7 +343,7 @@ async def get_system_overview(
     db=Depends(get_db),
 ) -> SystemOverview:
     """一次返回系统状态、网络、进程和磁盘信息。"""
-    async with resolve_ssh_client(session_id, state, user, db) as client:
+    async with resolve_ssh_client(session_id, state, user, db, reuse=True) as client:
         return await collect_system_overview(client)
 
 

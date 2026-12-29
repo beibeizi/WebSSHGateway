@@ -4,6 +4,7 @@ import asyncio
 import time
 from typing import List
 
+import asyncssh
 from fastapi import HTTPException
 
 from app.core.logging import get_logger
@@ -17,9 +18,9 @@ logger = get_logger(__name__)
 
 
 async def run_ssh_command(session_or_client, command: str, timeout: float = 5.0, *, required: bool = False) -> str:
-    """通过临时 SSH 客户端采集输出，必要指标失败时返回明确错误。"""
+    """通过 SSH 客户端的独立命令通道采集输出，必要指标失败时返回明确错误。"""
+    client = getattr(session_or_client, "client", session_or_client)
     try:
-        client = getattr(session_or_client, "client", session_or_client)
         result = await asyncio.wait_for(client.run(command, check=False), timeout=timeout)
         if required and (result.exit_status != 0 or not result.stdout.strip()):
             raise HTTPException(status_code=502, detail="目标机器的系统信息采集命令失败")
@@ -27,6 +28,9 @@ async def run_ssh_command(session_or_client, command: str, timeout: float = 5.0,
     except HTTPException:
         raise
     except Exception as error:
+        # AsyncSSH 取消 run 时可能留下尚未完成的命令通道，超时后释放传输层。
+        if isinstance(error, TimeoutError) and isinstance(client, asyncssh.SSHClientConnection):
+            client.close()
         logger.warning("SSH 命令执行失败 command=%s error=%s", command, error)
         if required:
             raise HTTPException(status_code=502, detail="无法读取目标机器的系统信息") from error

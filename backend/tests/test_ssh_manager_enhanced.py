@@ -10,7 +10,7 @@ import pytest
 from app.services import ssh_manager as ssh_manager_module
 from app.services.enhanced_session import EnhancedSessionError
 from app.services.ssh_manager import SessionManager
-from app.services.types import PtyInfo
+from app.services.types import PtyInfo, RemoteCapabilities
 
 
 class CommandResult:
@@ -107,13 +107,14 @@ def test_detect_remote_capabilities_probes_environment_and_waits_for_close(tmp_p
 
     async def fake_probe(probe_client):
         probed.append(probe_client)
+        return "/var/tmp/.webssh-gateway-1024"
 
     monkeypatch.setattr(manager, "connect_client", fake_connect)
     monkeypatch.setattr(ssh_manager_module, "probe_remote_enhanced_environment", fake_probe, raising=False)
 
     result = asyncio.run(manager.detect_remote_capabilities(make_connection(), {}))
 
-    assert result == ("aarch64", "Linux", True, None)
+    assert result == RemoteCapabilities("aarch64", "Linux", True, enhanced_remote_dir="/var/tmp/.webssh-gateway-1024")
     assert probed == [client]
     assert client.closed is True
     assert client.waited_closed is True
@@ -134,7 +135,7 @@ def test_detect_remote_capabilities_records_deterministic_probe_error(tmp_path: 
 
     result = asyncio.run(manager.detect_remote_capabilities(make_connection(), {}))
 
-    assert result == (
+    assert result == RemoteCapabilities(
         "aarch64",
         "Linux",
         False,

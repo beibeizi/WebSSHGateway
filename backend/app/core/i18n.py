@@ -113,6 +113,10 @@ _MESSAGE_CATALOG: dict[str, dict[str, str]] = {
         "zh": "目标机器临时目录不可写，无法启用增强持久化连接",
         "en": "The target temporary directory is not writable. Enhanced persistence cannot be enabled.",
     },
+    "enhanced_unsafe_path": {
+        "zh": "增强组件目录或文件的归属、类型或权限不安全，请检查后重新验证",
+        "en": "Check the owner, type and permissions of the enhanced component directory and file, then verify again.",
+    },
     "enhanced_temp_write_verify_failed": {
         "zh": "目标机器临时目录写入校验失败，无法启用增强持久化连接",
         "en": "Temporary directory write verification failed on the target host. Enhanced persistence cannot be enabled.",

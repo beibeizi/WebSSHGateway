@@ -252,7 +252,7 @@ export function SessionsDialogs({ state }: SessionsDialogsProps) {
         </div>
       ) : null}
 
-      {enhanceDialogOpen ? (
+      {state.enhancePrompt?.open ? (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 px-4"
           onMouseDown={(event) => {

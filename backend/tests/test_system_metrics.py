@@ -118,7 +118,7 @@ def test_standalone_metrics_use_darwin_commands(monkeypatch, endpoint: str) -> N
     client = MetricsClient()
 
     @asynccontextmanager
-    async def resolve(*args):
+    async def resolve(*args, **kwargs):
         yield client
 
     monkeypatch.setattr(system, "resolve_ssh_client", resolve)

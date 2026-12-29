@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import shlex
 import uuid
 from pathlib import Path
@@ -12,6 +13,12 @@ from app.services.types import PtyInfo
 
 
 logger = logging.getLogger(__name__)
+
+REMOTE_TEMP_DIRS = ("/tmp", "/var/tmp")
+_PRIVATE_DIR_NAME = re.compile(r"\.webssh-gateway-([0-9]{1,10})")
+_UNSAFE_PATH = "增强组件目录或文件的归属、类型或权限不安全，请检查后重新验证"
+_NO_WRITE = "目标机器临时目录不可写，无法启用增强持久化连接"
+_NO_EXEC = "目标机器临时目录禁止执行文件，无法启用增强持久化连接"
 
 
 class EnhancedSessionError(Exception):
@@ -66,29 +73,51 @@ async def _upload_with_ssh_stream(
         raise EnhancedSessionError("无法向目标机器上传增强持久化组件，请检查临时目录权限和可用空间")
 
 
-async def probe_remote_enhanced_environment(
-    client: asyncssh.SSHClientConnection,
-    remote_dir: str = "/tmp",
-) -> None:
-    quoted_directory = shlex.quote(remote_dir)
-    directory_result = await client.run(
-        f"test -d {quoted_directory} && test -w {quoted_directory}",
+def _private_dir_uid(remote_dir: str) -> str:
+    parent, _, name = remote_dir.rpartition("/")
+    match = _PRIVATE_DIR_NAME.fullmatch(name)
+    if parent not in REMOTE_TEMP_DIRS or not match:
+        raise EnhancedSessionError(_UNSAFE_PATH)
+    return match[1]
+
+
+def _check_owner_and_mode(quoted_path: str, mode: str) -> str:
+    # 兼容 BusyBox、macOS 扩展属性和 SELinux 标记，仅接受指定的文件类型和权限。
+    return (
+        f'test ! -L {quoted_path} && set -- $(LC_ALL=C ls -ldn {quoted_path}) && '
+        f'test "$3" = "$(id -u)" && test "${{1%[.@]}}" = {mode}'
+    )
+
+
+async def _prepare_private_dir(client: asyncssh.SSHClientConnection, remote_dir: str) -> None:
+    uid = _private_dir_uid(remote_dir)
+    parent = shlex.quote(remote_dir.rsplit("/", 1)[0])
+    directory = shlex.quote(remote_dir)
+    result = await client.run(
+        f"test -d {parent} && test -w {parent} || exit 1; "
+        f'test "$(id -u)" = {uid} || exit 2; '
+        f"umask 077; mkdir {directory} 2>/dev/null || test -d {directory} || exit 1; "
+        f"{_check_owner_and_mode(directory, 'drwx------')} || exit 2",
         check=False,
     )
-    if directory_result.exit_status != 0:
-        raise EnhancedSessionError("目标机器临时目录不可写，无法启用增强持久化连接")
+    if result.exit_status != 0:
+        raise EnhancedSessionError(_UNSAFE_PATH if result.exit_status == 2 else _NO_WRITE)
+
+
+async def _remote_size_matches(client: asyncssh.SSHClientConnection, quoted_path: str, expected: int) -> bool:
+    result = await client.run(f"wc -c < {quoted_path}", check=False)
+    return result.exit_status == 0 and _result_text(result.stdout) == str(expected)
+
+
+async def _probe_directory(client: asyncssh.SSHClientConnection, remote_dir: str) -> None:
+    await _prepare_private_dir(client, remote_dir)
 
     probe_payload = b"#!/bin/sh\nexit 0\n"
-    probe_path = f"{remote_dir.rstrip('/')}/.webssh-enhanced-probe-{uuid.uuid4().hex}"
+    probe_path = f"{remote_dir}/.webssh-enhanced-probe-{uuid.uuid4().hex}"
     quoted_probe = shlex.quote(probe_path)
     try:
         await _upload_with_ssh_stream(client, probe_payload, probe_path)
-        size_result = await client.run(f"wc -c < {quoted_probe}", check=False)
-        try:
-            remote_size = int(_result_text(size_result.stdout)) if size_result.exit_status == 0 else -1
-        except ValueError:
-            remote_size = -1
-        if remote_size != len(probe_payload):
+        if not await _remote_size_matches(client, quoted_probe, len(probe_payload)):
             raise EnhancedSessionError("目标机器临时目录写入校验失败，无法启用增强持久化连接")
 
         execute_result = await client.run(
@@ -96,22 +125,34 @@ async def probe_remote_enhanced_environment(
             check=False,
         )
         if execute_result.exit_status != 0:
-            raise EnhancedSessionError("目标机器临时目录禁止执行文件，无法启用增强持久化连接")
+            raise EnhancedSessionError(_NO_EXEC)
     finally:
         await _remove_remote_file(client, probe_path)
 
 
-def resolve_keepalive_binary(
-    binary_dir: Path | None,
-    arch: str,
-    remote_os: str,
-) -> tuple[Path, str] | None:
-    if not binary_dir:
-        return None
+async def probe_remote_enhanced_environment(client: asyncssh.SSHClientConnection) -> str:
+    identity = await client.run("id -u", check=False)
+    uid = _result_text(identity.stdout)
+    if identity.exit_status != 0 or not re.fullmatch(r"[0-9]{1,10}", uid):
+        raise EnhancedSessionError(_UNSAFE_PATH)
+    failure = EnhancedSessionError(_NO_WRITE)
+    for parent in REMOTE_TEMP_DIRS:
+        remote_dir = f"{parent}/.webssh-gateway-{uid}"
+        try:
+            await _probe_directory(client, remote_dir)
+            return remote_dir
+        except EnhancedSessionError as error:
+            # 只处理目录探测失败，保留更具体的执行或校验错误。SSH 异常直接向上传递。
+            if error.retryable:
+                raise
+            if str(error) != _NO_WRITE:
+                failure = error
+    raise failure
 
+
+def _normalize_arch(arch: str) -> str:
     normalized_arch = arch.strip().lower()
-    normalized_os = remote_os.strip().lower()
-    arch_alias = {
+    return {
         "arm64": "aarch64",
         "x64": "x86_64",
         "amd64": "x86_64",
@@ -119,6 +160,20 @@ def resolve_keepalive_binary(
         "x86_64": "x86_64",
     }.get(normalized_arch, normalized_arch)
 
+
+def build_remote_binary_path(remote_dir: str, arch: str) -> str:
+    _private_dir_uid(remote_dir)
+    arch_alias = _normalize_arch(arch)
+    if arch_alias not in {"aarch64", "x86_64"}:
+        raise EnhancedSessionError("当前目标机器不支持增强持久化连接")
+    return f"{remote_dir}/tmux.{arch_alias}"
+
+
+def resolve_keepalive_binary(binary_dir: Path | None, arch: str, remote_os: str) -> Path | None:
+    if not binary_dir:
+        return None
+    arch_alias = _normalize_arch(arch)
+    normalized_os = remote_os.strip().lower()
     filenames = {
         ("darwin", "aarch64"): "keeplive.macos-arm64",
         ("darwin", "x86_64"): "keeplive.macos-x86_64",
@@ -140,7 +195,7 @@ def resolve_keepalive_binary(
     if not binary_path.is_file():
         logger.warning("enhanced binary missing path=%s arch=%s os=%s", binary_path, arch, remote_os)
         return None
-    return binary_path, f"/tmp/tmux.{arch_alias}"
+    return binary_path
 
 
 async def cleanup_tmux_session(
@@ -247,12 +302,22 @@ async def ensure_remote_binary(
     local_path: Path,
     remote_path: str,
 ) -> str:
+    remote_dir, _, filename = remote_path.rpartition("/")
+    if filename not in {"tmux.aarch64", "tmux.x86_64"}:
+        raise EnhancedSessionError(_UNSAFE_PATH)
+    # 仅历史会话允许使用旧路径。新会话在安装时复核私有目录，兼容系统清理临时文件。
+    if remote_dir != "/tmp":
+        await _prepare_private_dir(client, remote_dir)
     quoted_remote = shlex.quote(remote_path)
-    existing = await client.run(f"test -x {quoted_remote}", check=False)
-    if existing.exit_status == 0:
-        if await _verify_remote_binary(client, remote_path):
-            return "existing"
-        await _remove_remote_file(client, remote_path)
+    existing = await client.run(
+        f"test -e {quoted_remote} || test -L {quoted_remote} || exit 1; "
+        f"{_check_owner_and_mode(quoted_remote, '-rwx------')} || exit 2",
+        check=False,
+    )
+    if existing.exit_status not in (0, 1):
+        raise EnhancedSessionError(_UNSAFE_PATH)
+    if existing.exit_status == 0 and await _verify_remote_binary(client, remote_path):
+        return "existing"
 
     payload = local_path.read_bytes()
     temporary_path = f"{remote_path}.upload-{uuid.uuid4().hex}"
@@ -274,12 +339,7 @@ async def ensure_remote_binary(
             await _remove_remote_file(client, temporary_path)
             await _upload_with_ssh_stream(client, payload, temporary_path)
 
-        size_result = await client.run(f"wc -c < {quoted_temporary}", check=False)
-        try:
-            remote_size = int(_result_text(size_result.stdout)) if size_result.exit_status == 0 else -1
-        except ValueError:
-            remote_size = -1
-        if remote_size != len(payload):
+        if not await _remote_size_matches(client, quoted_temporary, len(payload)):
             raise EnhancedSessionError("增强持久化组件上传校验失败，请检查目标机器可用空间")
 
         install_result = await client.run(

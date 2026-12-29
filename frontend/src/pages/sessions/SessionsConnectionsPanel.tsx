@@ -329,7 +329,7 @@ export function SessionsConnectionsPanel({ state }: SessionsConnectionsPanelProp
               </form>
             ) : (
               <div className="flex flex-wrap items-start justify-between gap-3">
-                <div className="space-y-1">
+                <div className="min-w-0 space-y-1">
                   <p className={`text-base font-semibold ${state.isDark ? "text-slate-100" : "text-slate-800"}`}>{conn.name}</p>
                   <p className={`text-xs ${state.isDark ? "text-slate-400" : "text-slate-500"}`}>
                     {conn.username}@{conn.host}:{conn.port}
@@ -362,6 +362,12 @@ export function SessionsConnectionsPanel({ state }: SessionsConnectionsPanelProp
                   {conn.remote_probe_status === "failed" && conn.remote_probe_error ? (
                     <p className={`text-xs ${state.isDark ? "text-rose-200" : "text-rose-700"}`}>
                       {conn.remote_probe_error}
+                    </p>
+                  ) : null}
+                  {conn.remote_probe_status === "verified" && !conn.enhanced_supported && conn.enhanced_probe_error ? (
+                    <p className={`break-words text-xs leading-5 ${state.isDark ? "text-amber-200" : "text-amber-800"}`}>
+                      {state.t("普通 SSH 仍可用。", "Standard SSH is still available. ")}
+                      {conn.enhanced_probe_error}
                     </p>
                   ) : null}
                   {conn.remote_probe_checked_at ? (

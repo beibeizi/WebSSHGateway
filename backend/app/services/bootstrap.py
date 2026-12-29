@@ -73,6 +73,10 @@ def ensure_connection_arch_columns(database: Database) -> None:
             connection.execute(text("ALTER TABLE connections ADD COLUMN enhanced_supported BOOLEAN DEFAULT 0"))
         if "enhanced_probe_error" not in columns:
             connection.execute(text("ALTER TABLE connections ADD COLUMN enhanced_probe_error VARCHAR(512)"))
+        if "enhanced_remote_dir" not in columns:
+            connection.execute(text("ALTER TABLE connections ADD COLUMN enhanced_remote_dir VARCHAR(255)"))
+            # 旧探测只检查了 /tmp。首次升级时让成功和失败缓存都失效，保留平台信息和会话路径。
+            connection.execute(text("UPDATE connections SET enhanced_supported = FALSE, enhanced_probe_error = NULL"))
 
 
 def ensure_session_enhanced_columns(database: Database) -> None:

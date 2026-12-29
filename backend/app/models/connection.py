@@ -27,4 +27,5 @@ class Connection(TimestampMixin, Base):
     remote_probe_checked_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     remote_probe_version: Mapped[int] = mapped_column(Integer, default=0)
     enhanced_supported: Mapped[bool] = mapped_column(Boolean, default=False)
+    enhanced_remote_dir: Mapped[str | None] = mapped_column(String(255), nullable=True)
     enhanced_probe_error: Mapped[str | None] = mapped_column(String(512), nullable=True)
